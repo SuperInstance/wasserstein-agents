@@ -24,7 +24,10 @@ impl fmt::Display for OtError {
             OtError::Invalid(why) => write!(f, "invalid input: {why}"),
             OtError::TooLarge => write!(f, "problem exceeds the size limit"),
             OtError::NotConverged { iterations, error } => {
-                write!(f, "not converged after {iterations} iterations (error {error:e})")
+                write!(
+                    f,
+                    "not converged after {iterations} iterations (error {error:e})"
+                )
             }
         }
     }
@@ -219,7 +222,10 @@ impl OptimalTransport {
                     key(a).total_cmp(&key(b))
                 })
                 .ok_or(OtError::Invalid("no demand left"))?;
-            let farthest = dist.iter().filter(|d| d.is_finite()).fold(0.0, |a: f64, &b| a.max(b));
+            let farthest = dist
+                .iter()
+                .filter(|d| d.is_finite())
+                .fold(0.0, |a: f64, &b| a.max(b));
             for (p, d) in potential.iter_mut().zip(&dist) {
                 *p += d.min(farthest);
             }
