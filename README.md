@@ -26,13 +26,13 @@ let agent_b = AgentDistribution::uniform(vec![
 ]);
 
 // Earth Mover's Distance: how much work to turn A into B?
-let distance = agent_a.wasserstein_distance(&agent_b);
+let distance = agent_a.wasserstein_distance(&agent_b).unwrap();
 println!("W₂(A, B) = {:.3}", distance);
-// ~5.0 — you'd need to shift each point by ~3 units on average
+// 3.000 — each point shifts by 3 units
 // This IS a metric: symmetric, non-negative, triangle inequality
 
 // Compare with itself — should be ~0
-let self_dist = agent_a.wasserstein_distance(&agent_a);
+let self_dist = agent_a.wasserstein_distance(&agent_a).unwrap();
 println!("W₂(A, A) = {:.3} (should be ~0)", self_dist);
 ```
 
@@ -56,11 +56,11 @@ let agent = AgentDistribution::weighted(
 
 println!("{} samples, {}D state space", agent.len(), agent.dimension());
 
-let mean = agent.mean();
+let mean = agent.mean().unwrap();
 println!("Mean: [{:.1}, {:.1}]", mean[0], mean[1]);
 // Mean latency ~17.5, throughput ~870
 
-let cov = agent.covariance();
+let cov = agent.covariance().unwrap();
 println!("Covariance:");
 println!("  Var(latency)     = {:.1}", cov[0][0]);
 println!("  Var(throughput)  = {:.1}", cov[1][1]);
@@ -68,7 +68,7 @@ println!("  Cov(lat, tput)   = {:.1}", cov[0][1]);
 // High variance in latency = inconsistent performance
 
 // Distance matrix: how far apart are the agent's own samples?
-let dm = agent.distance_matrix();
+let dm = agent.distance_matrix().unwrap();
 println!("Distance from sample 0 to 3: {:.1}", dm[0][3]);
 // The degraded run (sample 3) is far from normal runs
 ```
@@ -76,13 +76,15 @@ println!("Distance from sample 0 to 3: {:.1}", dm[0][3]);
 ### Spreading Agents Apart
 
 ```rust
-let spread = agent.spread(2.0); // move each sample 2x away from centroid
-let mean_before = agent.mean();
-let mean_after = spread.mean();
+# use wasserstein_agents::AgentDistribution;
+# let agent = AgentDistribution::uniform(vec![vec![12.0, 950.0], vec![45.0, 500.0]]);
+let spread = agent.spread(2.0).unwrap(); // move each sample 2x away from centroid
+let mean_before = agent.mean().unwrap();
+let mean_after = spread.mean().unwrap();
 println!("Mean before: [{:.1}, {:.1}]", mean_before[0], mean_before[1]);
 println!("Mean after:  [{:.1}, {:.1}]", mean_after[0], mean_after[1]);
 // Mean stays the same — spreading is symmetric around the centroid
-let spread_dist = agent.wasserstein_distance(&spread);
+let spread_dist = agent.wasserstein_distance(&spread).unwrap();
 println!("W₂(original, spread) = {:.1}", spread_dist);
 ```
 
@@ -90,7 +92,7 @@ println!("W₂(original, spread) = {:.1}", spread_dist);
 
 ## 3. Sinkhorn Algorithm: Step by Step
 
-The Sinkhorn algorithm solves optimal transport by adding entropy regularization. It alternates between normalizing rows and columns.
+The Sinkhorn algorithm solves optimal transport by adding entropy regularization. It alternates between normalizing rows and columns, here in the log domain. The plan it returns is blurred, so its cost is above the exact optimum; use `OptimalTransport` for exact distances. It returns an error if it has not converged, which happens when ε is small compared with the costs.
 
 ```rust
 use wasserstein_agents::SinkhornSolver;
@@ -107,7 +109,7 @@ let mu = vec![0.25, 0.25, 0.25, 0.25]; // uniform source
 let nu = vec![0.25, 0.25, 0.25, 0.25]; // uniform target
 
 let solver = SinkhornSolver::new(0.1); // regularization ε=0.1
-let plan = solver.solve(&cost, &mu, &nu);
+let plan = solver.solve(&cost, &mu, &nu).unwrap();
 
 println!("Transport plan:");
 for (i, row) in plan.iter().enumerate() {
@@ -139,8 +141,8 @@ let cost = vec![
 let mu = vec![0.5, 0.5, 0.0]; // mass at positions 0 and 1
 let nu = vec![0.0, 0.5, 0.5]; // mass at positions 1 and 2
 
-let solver = SinkhornSolver::new(0.05);
-let plan = solver.solve(&cost, &mu, &nu);
+let solver = SinkhornSolver::new(0.5);
+let plan = solver.solve(&cost, &mu, &nu).unwrap();
 
 println!("Moving mass from [0.5, 0.5, 0] to [0, 0.5, 0.5]:");
 for (i, row) in plan.iter().enumerate() {
@@ -166,6 +168,7 @@ for j in 0..3 {
 ```rust
 use wasserstein_agents::OptimalTransport;
 
+// Squared distances between the points 0, 1, 2, 3
 let cost = vec![
     vec![0.0, 1.0, 4.0, 9.0],
     vec![1.0, 0.0, 1.0, 4.0],
@@ -176,16 +179,20 @@ let cost = vec![
 let mu = vec![0.5, 0.5, 0.0, 0.0];
 let nu = vec![0.0, 0.0, 0.5, 0.5];
 
-let w1 = OptimalTransport::wasserstein_1(&cost, &mu, &nu);
-let w2 = OptimalTransport::wasserstein_2(&cost, &mu, &nu);
+let distances: Vec<Vec<f64>> = cost.iter()
+    .map(|r| r.iter().map(|c: &f64| c.sqrt()).collect())
+    .collect();
 
-println!("W₁ = {:.3}", w1); // linear cost: Σ cᵢⱼ Tᵢⱼ
-println!("W₂ = {:.3}", w2); // quadratic cost: √(Σ cᵢⱼ² Tᵢⱼ)
+let w1 = OptimalTransport::wasserstein_1(&distances, &mu, &nu).unwrap();
+let w2 = OptimalTransport::wasserstein_2(&cost, &mu, &nu).unwrap();
+
+println!("W₁ = {:.3}", w1); // the least Σ cᵢⱼ Tᵢⱼ, with distances in `cost`
+println!("W₂ = {:.3}", w2); // √(least Σ cᵢⱼ Tᵢⱼ): for W₂, put SQUARED distances in `cost`
 // W₂ penalizes long-distance moves more harshly
 // W₁ treats all moves linearly — "1 unit of dirt moved 3 units costs 3"
-// W₂ squres the distance — "1 unit of dirt moved 3 units costs 9"
+// W₂ squares the distance — "1 unit of dirt moved 3 units costs 9"
 
-let w2_sq = OptimalTransport::wasserstein_2_squared(&cost, &mu, &nu);
+let w2_sq = OptimalTransport::wasserstein_2_squared(&cost, &mu, &nu).unwrap();
 println!("W₂² = {:.3}", w2_sq);
 ```
 
@@ -210,12 +217,12 @@ let fleet_b = AgentDistribution::uniform(vec![
     vec![0.6, 0.4],
 ]);
 
-let dist = fleet_a.wasserstein_distance(&fleet_b);
+let dist = fleet_a.wasserstein_distance(&fleet_b).unwrap();
 println!("W₂(fleet A, fleet B) = {:.3}", dist);
 // Small distance = fine-tuning didn't break things
 
 // Optimal assignment: which agent in A maps to which in B?
-let plan = fleet_a.optimal_assignment(&fleet_b);
+let plan = fleet_a.optimal_assignment(&fleet_b).unwrap();
 println!("Optimal transport plan:");
 for (i, row) in plan.iter().enumerate() {
     let best_j = row.iter().enumerate()
@@ -230,7 +237,7 @@ for (i, row) in plan.iter().enumerate() {
 
 ## 6. JKO Gradient Flow: Agents Evolving Over Time
 
-The Jordan-Kinderlehrer-Otto (JKO) scheme evolves a distribution by minimizing transport cost + functional cost at each step. It's gradient descent *in the space of distributions*.
+The Jordan-Kinderlehrer-Otto (JKO) scheme evolves a distribution by minimizing transport cost + functional cost at each step. It's gradient descent *in the space of distributions*. This crate does it for a potential energy only (no entropy term): `flow_to_origin` is the exact JKO step for |x|²/2, and `flow_with_potential` takes explicit Euler steps.
 
 ```rust
 use wasserstein_agents::{AgentDistribution, JKOScheme};
@@ -242,11 +249,11 @@ let initial = AgentDistribution::uniform(vec![
 
 // JKO with quadratic potential: drives agents toward origin
 let jko = JKOScheme::new(0.1, 50); // dt=0.1, 50 steps
-let trajectory = jko.flow_to_origin(&initial);
+let trajectory = jko.flow_to_origin(&initial).unwrap();
 
 println!("Gradient flow trajectory:");
 for (step, dist) in trajectory.iter().enumerate() {
-    let mean = dist.mean();
+    let mean = dist.mean().unwrap();
     if step % 10 == 0 || step == trajectory.len() - 1 {
         println!("  t={:5.1}: mean={:.3}, positions={:?}",
             step as f64 * 0.1,
@@ -257,11 +264,11 @@ for (step, dist) in trajectory.iter().enumerate() {
 }
 
 let final_dist = trajectory.last().unwrap();
-let final_mean = final_dist.mean();
-println!("\nFinal mean: [{:.4}] (converging to 0)", final_mean[0]);
+let final_mean = final_dist.mean().unwrap();
+println!("\nFinal mean: [{:.4}] (heading to 0)", final_mean[0]);
 
 // Track the Wasserstein distance between consecutive steps
-let w_traj = jko.wasserstein_trajectory(&trajectory);
+let w_traj = jko.wasserstein_trajectory(&trajectory).unwrap();
 println!("Step sizes (W₂ between consecutive distributions):");
 for (i, &w) in w_traj.iter().enumerate() {
     if i < 5 || i >= w_traj.len() - 2 {
@@ -286,7 +293,7 @@ let initial = AgentDistribution::uniform(vec![
 let grad_v = |p: &[f64]| vec![2.0 * (p[0] - 3.0), 2.0 * (p[1] - 3.0)];
 
 let jko = JKOScheme::new(0.05, 100);
-let traj = jko.flow_with_potential(&initial, grad_v);
+let traj = jko.flow_with_potential(&initial, grad_v).unwrap();
 
 let final_pos = &traj.last().unwrap().positions;
 println!("After 100 steps:");
@@ -306,7 +313,7 @@ The Wasserstein barycenter is the Fréchet mean in distribution space — the di
 use wasserstein_agents::OptimalTransport;
 
 // Three agent distributions (1D, on a shared grid of 5 points)
-let grid = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+let grid: Vec<f64> = vec![0.0, 1.0, 2.0, 3.0, 4.0];
 
 // Distribution 1: peaked at 0
 let mu1 = vec![0.5, 0.3, 0.1, 0.05, 0.05];
@@ -320,19 +327,20 @@ let cost: Vec<Vec<f64>> = (0..5)
     .collect();
 
 let distributions = vec![
-    (&mu1[..], &cost),
-    (&mu2[..], &cost),
-    (&mu3[..], &cost),
+    (&mu1[..], &cost[..]),
+    (&mu2[..], &cost[..]),
+    (&mu3[..], &cost[..]),
 ];
 let weights = vec![1.0/3.0, 1.0/3.0, 1.0/3.0];
 
-let bary = OptimalTransport::barycenter(&distributions, &weights, 20);
+let bary = OptimalTransport::barycenter(&distributions, &weights, 1000, 1.0).unwrap();
 
 println!("Barycenter distribution:");
 for (i, &v) in bary.iter().enumerate() {
     println!("  x={:.0}: {:.3} {}", grid[i], v, "█".repeat((v * 50.0) as usize));
 }
-// Should be peaked in the middle — the "consensus" of the three distributions
+// Spread around the middle — the "consensus" of the three distributions.
+// The last argument blurs the result: it is the entropic regularization.
 // Unlike Euclidean averaging of probabilities (which is just the arithmetic mean),
 // the Wasserstein barycenter respects the geometry of the underlying space
 ```
@@ -341,18 +349,18 @@ for (i, &v) in bary.iter().enumerate() {
 
 ## The Full Picture
 
-```
+```text
 Agent A (distribution)    Agent B (distribution)
         ↓                         ↓
         └─── cost matrix ────────┘
                      ↓
-              Sinkhorn solver
+       exact solver  (or Sinkhorn)
                      ↓
            Transport plan T[i][j]
            "how much mass from i to j"
                      ↓
-         W₁ = Σ cᵢⱼ Tᵢⱼ     (linear cost)
-         W₂ = √(Σ cᵢⱼ² Tᵢⱼ)  (quadratic cost)
+         W₁ = min Σ dᵢⱼ Tᵢⱼ      (distances)
+         W₂ = √(min Σ dᵢⱼ² Tᵢⱼ)  (squared distances)
                      ↓
         ┌────────────┼────────────┐
         ↓            ↓            ↓
@@ -373,5 +381,9 @@ Agent A (distribution)    Agent B (distribution)
 |------|-------------|
 | `AgentDistribution` | Positions + weights. Mean, covariance, distance matrix. Wasserstein distance. |
 | `SinkhornSolver` | Entropy-regularized optimal transport. Returns transport plan matrix. |
-| `OptimalTransport` | W₁, W₂, W₂² distances. Barycenter computation. |
+| `OptimalTransport` | Exact W₁, W₂, W₂² and plans (up to 512 points a side). Entropic barycenter. |
 | `JKOScheme` | Wasserstein gradient flow. Quadratic potential, custom potentials, trajectory tracking. |
+
+## License
+
+MIT

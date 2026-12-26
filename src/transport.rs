@@ -1,109 +1,152 @@
-//! Sinkhorn algorithm for entropy-regularized optimal transport.
+//! Exact optimal transport, log-domain Sinkhorn and entropic barycenters.
 
-/// Optimal transport solver using Sinkhorn iterations.
+use std::fmt;
+
+/// The most points on either side of an exact transport problem.
+pub const MAX_EXACT: usize = 512;
+/// The most entries of a cost matrix for Sinkhorn.
+pub const MAX_ENTRIES: usize = 1 << 20;
+
+/// Why a result could not be computed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OtError {
+    /// Shapes, masses, costs or parameters are not usable.
+    Invalid(&'static str),
+    /// The problem is larger than the limit.
+    TooLarge,
+    /// The iterations ran out before the tolerance was met.
+    NotConverged { iterations: usize, error: f64 },
+}
+
+impl fmt::Display for OtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OtError::Invalid(why) => write!(f, "invalid input: {why}"),
+            OtError::TooLarge => write!(f, "problem exceeds the size limit"),
+            OtError::NotConverged { iterations, error } => {
+                write!(f, "not converged after {iterations} iterations (error {error:e})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OtError {}
+
+fn total(mass: &[f64]) -> Result<f64, OtError> {
+    let sum: f64 = mass.iter().sum();
+    if mass.iter().all(|m| m.is_finite() && *m >= 0.0) && sum.is_finite() && sum > 0.0 {
+        Ok(sum)
+    } else {
+        Err(OtError::Invalid(
+            "masses must be finite, non-negative and not all zero",
+        ))
+    }
+}
+
+/// Check a problem and return `nu` rescaled to exactly the mass of `mu`.
+fn check(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> Result<Vec<f64>, OtError> {
+    if cost.len() != mu.len() || cost.iter().any(|row| row.len() != nu.len()) {
+        return Err(OtError::Invalid("cost must be mu.len() by nu.len()"));
+    }
+    if !cost.iter().flatten().all(|c| c.is_finite()) {
+        return Err(OtError::Invalid("costs must be finite"));
+    }
+    let (a, b) = (total(mu)?, total(nu)?);
+    if (a - b).abs() > 1e-9 * a.max(b) {
+        return Err(OtError::Invalid("mu and nu must have the same total mass"));
+    }
+    Ok(nu.iter().map(|x| x * (a / b)).collect())
+}
+
+/// Entropy-regularized optimal transport in the log domain.
 pub struct SinkhornSolver {
-    /// Regularization parameter (entropy strength).
     pub regularization: f64,
-    /// Maximum iterations.
     pub max_iterations: usize,
-    /// Convergence tolerance.
+    /// Largest accepted L1 error of the row sums, relative to the total mass.
     pub tolerance: f64,
+}
+
+fn log_sum_exp(terms: impl Iterator<Item = f64> + Clone) -> f64 {
+    let max = terms.clone().fold(f64::NEG_INFINITY, f64::max);
+    if max == f64::NEG_INFINITY {
+        return max;
+    }
+    max + terms.map(|t| (t - max).exp()).sum::<f64>().ln()
+}
+
+/// `-cost / eps`, checked.
+fn log_kernel(cost: &[Vec<f64>], eps: f64) -> Result<Vec<Vec<f64>>, OtError> {
+    if !(eps.is_finite() && eps > 0.0) {
+        return Err(OtError::Invalid("regularization must be positive"));
+    }
+    let k: Vec<Vec<f64>> = cost
+        .iter()
+        .map(|row| row.iter().map(|c| -c / eps).collect())
+        .collect();
+    if k.iter().flatten().all(|x| x.is_finite()) {
+        Ok(k)
+    } else {
+        Err(OtError::Invalid("cost / regularization overflows"))
+    }
 }
 
 impl SinkhornSolver {
     pub fn new(regularization: f64) -> Self {
         Self {
             regularization,
-            max_iterations: 1000,
+            max_iterations: 10_000,
             tolerance: 1e-8,
         }
     }
 
-    /// Compute entropy-regularized optimal transport plan.
-    /// Returns the transport matrix T where T[i][j] = mass moved from i to j.
-    ///
-    /// Uses the Sinkhorn-Knopp algorithm:
-    /// K = exp(-C/ε), then alternately normalize rows and columns.
-    pub fn solve(&self, cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> Vec<Vec<f64>> {
-        let n = mu.len();
-        let m = nu.len();
-        let eps = self.regularization;
-
-        // Kernel matrix K = exp(-C/ε)
-        let k: Vec<Vec<f64>> = (0..n)
-            .map(|i| {
-                (0..m)
-                    .map(|j| (-cost[i][j] / eps).exp().max(1e-300))
-                    .collect()
-            })
-            .collect();
-
-        // Dual variables (log domain for numerical stability)
-        let mut u = vec![0.0f64; n];
-        let mut v = vec![0.0f64; m];
-
+    /// The regularized transport plan, or an error if the row sums are still
+    /// off by more than the tolerance after `max_iterations`. A small
+    /// regularization relative to the costs converges slowly.
+    pub fn solve(
+        &self,
+        cost: &[Vec<f64>],
+        mu: &[f64],
+        nu: &[f64],
+    ) -> Result<Vec<Vec<f64>>, OtError> {
+        let (n, m) = (mu.len(), nu.len());
+        if n.saturating_mul(m) > MAX_ENTRIES {
+            return Err(OtError::TooLarge);
+        }
+        let nu = check(cost, mu, nu)?;
+        let k = log_kernel(cost, self.regularization)?;
+        let mass: f64 = mu.iter().sum();
+        let ln_mu: Vec<f64> = mu.iter().map(|x| x.ln()).collect();
+        let ln_nu: Vec<f64> = nu.iter().map(|x| x.ln()).collect();
+        let mut u = vec![0.0; n];
+        let mut v = vec![0.0; m];
+        let mut error = f64::INFINITY;
         for _ in 0..self.max_iterations {
-            // u = log(mu) - log(K * exp(v))
-            let new_u: Vec<f64> = (0..n)
+            for i in 0..n {
+                u[i] = ln_mu[i] - log_sum_exp((0..m).map(|j| k[i][j] + v[j]));
+            }
+            for j in 0..m {
+                v[j] = ln_nu[j] - log_sum_exp((0..n).map(|i| k[i][j] + u[i]));
+            }
+            // Columns are now exact; measure the rows.
+            error = (0..n)
                 .map(|i| {
-                    let sum: f64 = (0..m).map(|j| k[i][j] * v[j].exp()).sum();
-                    if sum > 1e-300 {
-                        mu[i].ln() - sum.ln()
-                    } else {
-                        u[i]
-                    }
+                    let row = (u[i] + log_sum_exp((0..m).map(|j| k[i][j] + v[j]))).exp();
+                    (row - mu[i]).abs()
                 })
-                .collect();
-
-            // v = log(nu) - log(K^T * exp(u))
-            let new_v: Vec<f64> = (0..m)
-                .map(|j| {
-                    let sum: f64 = (0..n).map(|i| k[i][j] * new_u[i].exp()).sum();
-                    if sum > 1e-300 {
-                        nu[j].ln() - sum.ln()
-                    } else {
-                        v[j]
-                    }
-                })
-                .collect();
-
-            // Check convergence
-            let change: f64 = new_u
-                .iter()
-                .zip(&u)
-                .map(|(a, b)| (a - b).abs())
                 .sum::<f64>()
-                + new_v
-                    .iter()
-                    .zip(&v)
-                    .map(|(a, b)| (a - b).abs())
-                    .sum::<f64>();
-            u = new_u;
-            v = new_v;
-
-            if change < self.tolerance {
-                break;
+                / mass;
+            if error <= self.tolerance {
+                return Ok((0..n)
+                    .map(|i| (0..m).map(|j| (u[i] + k[i][j] + v[j]).exp()).collect())
+                    .collect());
             }
         }
-
-        // Build transport matrix
-        (0..n)
-            .map(|i| {
-                (0..m)
-                    .map(|j| {
-                        let t = u[i].exp() * k[i][j] * v[j].exp();
-                        if t.is_nan() || t.is_infinite() {
-                            0.0
-                        } else {
-                            t
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
+        Err(OtError::NotConverged {
+            iterations: self.max_iterations,
+            error,
+        })
     }
 
-    /// Compute the transport cost of a plan.
     pub fn transport_cost(plan: &[Vec<f64>], cost: &[Vec<f64>]) -> f64 {
         plan.iter()
             .zip(cost)
@@ -112,80 +155,212 @@ impl SinkhornSolver {
     }
 }
 
-/// Optimal transport utilities.
+/// Exact optimal transport.
 pub struct OptimalTransport;
 
 impl OptimalTransport {
-    /// Wasserstein-1 distance (Earth Mover's Distance) for discrete distributions.
-    /// W_1 = min_T Σ_{ij} C_{ij} T_{ij} subject to T1=μ, T^T1=ν.
-    /// Simplified: uses Sinkhorn with small regularization.
-    pub fn wasserstein_1(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> f64 {
-        let solver = SinkhornSolver::new(0.01);
-        let plan = solver.solve(cost, mu, nu);
-        SinkhornSolver::transport_cost(&plan, cost)
+    /// An optimal plan, by successive shortest paths.
+    pub fn plan(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> Result<Vec<Vec<f64>>, OtError> {
+        let (n, m) = (mu.len(), nu.len());
+        if n > MAX_EXACT || m > MAX_EXACT {
+            return Err(OtError::TooLarge);
+        }
+        let mut demand = check(cost, mu, nu)?;
+        let mut supply = mu.to_vec();
+        // Adding a constant to every cost does not change which plan is best.
+        let low = cost.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+        let c: Vec<Vec<f64>> = cost
+            .iter()
+            .map(|row| row.iter().map(|x| x - low).collect())
+            .collect();
+        if !c.iter().flatten().all(|x| x.is_finite()) {
+            return Err(OtError::Invalid("the range of costs overflows"));
+        }
+        let tiny = supply.iter().sum::<f64>() * 1e-14;
+        let mut flow = vec![vec![0.0; m]; n];
+        let mut potential = vec![0.0; n + m];
+
+        // Sources are nodes 0..n, sinks n..n+m.
+        for _ in 0..4 * (n + m) * (n + m) {
+            if supply.iter().all(|s| *s <= tiny) || demand.iter().all(|d| *d <= tiny) {
+                return Ok(flow);
+            }
+            let mut dist = vec![f64::INFINITY; n + m];
+            let mut from = vec![usize::MAX; n + m];
+            let mut done = vec![false; n + m];
+            for i in (0..n).filter(|&i| supply[i] > tiny) {
+                dist[i] = 0.0;
+            }
+            while let Some(a) = (0..n + m)
+                .filter(|&a| !done[a] && dist[a].is_finite())
+                .min_by(|&a, &b| dist[a].total_cmp(&dist[b]))
+            {
+                done[a] = true;
+                let neighbours = if a < n { n..n + m } else { 0..n };
+                for b in neighbours {
+                    let step = if a < n {
+                        c[a][b - n] + potential[a] - potential[b]
+                    } else if flow[b][a - n] > 0.0 {
+                        -c[b][a - n] + potential[a] - potential[b]
+                    } else {
+                        continue;
+                    };
+                    let through = dist[a] + step.max(0.0);
+                    if !done[b] && through < dist[b] {
+                        dist[b] = through;
+                        from[b] = a;
+                    }
+                }
+            }
+            let end = (0..m)
+                .filter(|&j| demand[j] > tiny)
+                .min_by(|&a, &b| {
+                    let key = |j: usize| dist[n + j] + potential[n + j];
+                    key(a).total_cmp(&key(b))
+                })
+                .ok_or(OtError::Invalid("no demand left"))?;
+            let farthest = dist.iter().filter(|d| d.is_finite()).fold(0.0, |a: f64, &b| a.max(b));
+            for (p, d) in potential.iter_mut().zip(&dist) {
+                *p += d.min(farthest);
+            }
+
+            // Walk back to a source with supply, find the bottleneck, apply it.
+            let mut amount = demand[end];
+            let mut at = n + end;
+            while from[at] != usize::MAX {
+                let prev = from[at];
+                if prev >= n {
+                    amount = amount.min(flow[at][prev - n]);
+                }
+                at = prev;
+            }
+            let start = at;
+            amount = amount.min(supply[start]);
+            let mut at = n + end;
+            while from[at] != usize::MAX {
+                let prev = from[at];
+                if prev < n {
+                    flow[prev][at - n] += amount;
+                } else {
+                    flow[at][prev - n] -= amount;
+                }
+                at = prev;
+            }
+            supply[start] -= amount;
+            demand[end] -= amount;
+        }
+        Err(OtError::NotConverged {
+            iterations: 4 * (n + m) * (n + m),
+            error: supply.iter().sum(),
+        })
     }
 
-    /// Wasserstein-2 distance (squared).
-    /// W_2^2 = min_T Σ_{ij} |x_i - x_j|^2 T_{ij}.
-    pub fn wasserstein_2_squared(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> f64 {
-        let solver = SinkhornSolver::new(0.01);
-        let plan = solver.solve(cost, mu, nu);
-        SinkhornSolver::transport_cost(&plan, cost)
+    /// The least total cost for the given cost matrix. With distances as costs
+    /// and unit mass this is the Wasserstein-1 distance.
+    pub fn wasserstein_1(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> Result<f64, OtError> {
+        let value = SinkhornSolver::transport_cost(&Self::plan(cost, mu, nu)?, cost);
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(OtError::Invalid("total cost overflows"))
+        }
     }
 
-    /// Wasserstein-2 distance (square root of W_2^2).
-    pub fn wasserstein_2(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> f64 {
-        Self::wasserstein_2_squared(cost, mu, nu).max(0.0).sqrt()
+    /// The same minimum, for a cost matrix of **squared** distances.
+    pub fn wasserstein_2_squared(
+        cost: &[Vec<f64>],
+        mu: &[f64],
+        nu: &[f64],
+    ) -> Result<f64, OtError> {
+        Self::wasserstein_1(cost, mu, nu)
     }
 
-    /// Barycenter of distributions using fixed-point iteration.
-    /// Finds distribution ν that minimizes Σ_k λ_k W(ν, μ_k).
+    /// Wasserstein-2 distance, for a cost matrix of **squared** distances.
+    pub fn wasserstein_2(cost: &[Vec<f64>], mu: &[f64], nu: &[f64]) -> Result<f64, OtError> {
+        Ok(Self::wasserstein_2_squared(cost, mu, nu)?.max(0.0).sqrt())
+    }
+
+    /// Entropy-regularized barycenter by iterative Bregman projections.
+    ///
+    /// Each input is `(masses, cost)` with `cost[i][j]` the cost from point `i`
+    /// of the barycenter's support to point `j` of that input. Masses and
+    /// weights are normalized to 1. Returns an error if the barycenter still
+    /// changes by more than 1e-9 after `max_iterations`. Larger
+    /// `regularization` blurs the result.
     pub fn barycenter(
         distributions: &[(&[f64], &[Vec<f64>])],
         weights: &[f64],
-        n_iterations: usize,
-    ) -> Vec<f64> {
-        if distributions.is_empty() {
-            return vec![];
+        max_iterations: usize,
+        regularization: f64,
+    ) -> Result<Vec<f64>, OtError> {
+        if distributions.len() != weights.len() {
+            return Err(OtError::Invalid("one weight for each distribution"));
         }
-        let n = distributions[0].0.len();
-
-        // Initialize as weighted average
-        let mut bary: Vec<f64> = (0..n)
-            .map(|i| {
-                distributions
-                    .iter()
-                    .zip(weights)
-                    .map(|((dist, _), w)| dist[i] * w)
-                    .sum()
-            })
-            .collect();
-
-        let solver = SinkhornSolver::new(0.1);
-
-        for _ in 0..n_iterations {
-            let mut new_bary = vec![0.0; n];
-            let mut total_weight = 0.0;
-
-            for ((dist, cost), w) in distributions.iter().zip(weights) {
-                let plan = solver.solve(cost, &bary, dist);
-                // Push-forward: new_bary[j] += w * Σ_i T_{ij}... simplified
-                for j in 0..n {
-                    let push: f64 = (0..n).map(|i| plan[i][j]).sum();
-                    new_bary[j] += w * push;
-                }
-                total_weight += w;
+        let weight_sum = total(weights)?;
+        let n = distributions[0].1.len();
+        if n == 0 {
+            return Err(OtError::Invalid("empty support"));
+        }
+        let mut entries: usize = 0;
+        let mut inputs = Vec::new();
+        for (masses, cost) in distributions {
+            entries = entries.saturating_add(n.saturating_mul(masses.len()));
+            if entries > MAX_ENTRIES {
+                return Err(OtError::TooLarge);
             }
-
-            if total_weight > 0.0 {
-                for v in new_bary.iter_mut() {
-                    *v /= total_weight;
-                }
+            if cost.len() != n || cost.iter().any(|row| row.len() != masses.len()) {
+                return Err(OtError::Invalid("cost must be support by masses.len()"));
             }
-            bary = new_bary;
+            if !cost.iter().flatten().all(|c| c.is_finite()) {
+                return Err(OtError::Invalid("costs must be finite"));
+            }
+            let sum = total(masses)?;
+            let ln_b: Vec<f64> = masses.iter().map(|x| (x / sum).ln()).collect();
+            inputs.push((ln_b, log_kernel(cost, regularization)?));
         }
 
-        bary
+        let mut u = vec![vec![0.0; n]; inputs.len()];
+        let mut bary = vec![0.0; n];
+        let mut error = f64::INFINITY;
+        for _ in 0..max_iterations {
+            let kv: Vec<Vec<f64>> = inputs
+                .iter()
+                .zip(&u)
+                .map(|((ln_b, k), u)| {
+                    let v: Vec<f64> = (0..ln_b.len())
+                        .map(|j| ln_b[j] - log_sum_exp((0..n).map(|i| k[i][j] + u[i])))
+                        .collect();
+                    (0..n)
+                        .map(|i| log_sum_exp(k[i].iter().zip(&v).map(|(a, b)| a + b)))
+                        .collect()
+                })
+                .collect();
+            let ln_a: Vec<f64> = (0..n)
+                .map(|i| {
+                    kv.iter()
+                        .zip(weights)
+                        .filter(|(_, w)| **w > 0.0)
+                        .map(|(kv, w)| w / weight_sum * kv[i])
+                        .sum()
+                })
+                .collect();
+            for (u, kv) in u.iter_mut().zip(&kv) {
+                for i in 0..n {
+                    u[i] = ln_a[i] - kv[i];
+                }
+            }
+            let next: Vec<f64> = ln_a.iter().map(|x| x.exp()).collect();
+            error = next.iter().zip(&bary).map(|(a, b)| (a - b).abs()).sum();
+            bary = next;
+            let sum: f64 = bary.iter().sum();
+            if error <= 1e-9 && (sum - 1.0).abs() <= 1e-6 {
+                return Ok(bary.iter().map(|x| x / sum).collect());
+            }
+        }
+        Err(OtError::NotConverged {
+            iterations: max_iterations,
+            error,
+        })
     }
 }
 
@@ -199,7 +374,7 @@ mod tests {
         let mu = vec![0.5, 0.5];
         let nu = vec![0.5, 0.5];
         let solver = SinkhornSolver::new(0.1);
-        let plan = solver.solve(&cost, &mu, &nu);
+        let plan = solver.solve(&cost, &mu, &nu).unwrap();
         // With identical distributions and symmetric cost, plan should be approximately diagonal
         assert!(plan[0][0] > 0.1);
         assert!(plan[1][1] > 0.1);
@@ -211,7 +386,7 @@ mod tests {
         let mu = vec![0.3, 0.7];
         let nu = vec![0.6, 0.4];
         let solver = SinkhornSolver::new(0.1);
-        let plan = solver.solve(&cost, &mu, &nu);
+        let plan = solver.solve(&cost, &mu, &nu).unwrap();
         // Row sums should approximate mu
         let row0: f64 = plan[0].iter().sum();
         let row1: f64 = plan[1].iter().sum();
@@ -223,7 +398,7 @@ mod tests {
     fn test_wasserstein_1_same_distribution() {
         let cost = vec![vec![0.0, 1.0], vec![1.0, 0.0]];
         let mu = vec![0.5, 0.5];
-        let w = OptimalTransport::wasserstein_1(&cost, &mu, &mu);
+        let w = OptimalTransport::wasserstein_1(&cost, &mu, &mu).unwrap();
         assert!(w < 0.1); // Same distribution → ~0 distance
     }
 
@@ -232,7 +407,7 @@ mod tests {
         let cost = vec![vec![0.0, 2.0], vec![2.0, 0.0]];
         let mu = vec![0.5, 0.5];
         let nu = vec![0.5, 0.5];
-        let w = OptimalTransport::wasserstein_2(&cost, &mu, &nu);
+        let w = OptimalTransport::wasserstein_2(&cost, &mu, &nu).unwrap();
         assert!(w >= 0.0);
     }
 
