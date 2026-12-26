@@ -218,7 +218,7 @@ fn unequal_weights_match_brute_force_on_units() {
             .collect();
         let owners = |w: &[usize]| -> Vec<usize> {
             (0..w.len())
-                .flat_map(|i| std::iter::repeat(i).take(w[i]))
+                .flat_map(|i| std::iter::repeat_n(i, w[i]))
                 .collect()
         };
         let (from, to) = (owners(&a), owners(&b));
