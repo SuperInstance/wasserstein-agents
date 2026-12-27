@@ -26,12 +26,8 @@ fn main() {
     {
         // The cost matrix measures how much "work" it takes to move mass
         // between two distributions. Here we use cross_cost_matrix.
-        let source = AgentDistribution::uniform(vec![
-            vec![0.0], vec![1.0],
-        ]);
-        let target = AgentDistribution::uniform(vec![
-            vec![0.5], vec![1.5],
-        ]);
+        let source = AgentDistribution::uniform(vec![vec![0.0], vec![1.0]]);
+        let target = AgentDistribution::uniform(vec![vec![0.5], vec![1.5]]);
         let cost = source.cross_cost_matrix(&target);
         println!("Source positions: {:?}", source.positions);
         println!("Target positions: {:?}", target.positions);
@@ -73,8 +69,8 @@ fn main() {
             vec![1.0, 0.0, 1.0],
             vec![3.0, 1.0, 0.0],
         ];
-        let mu = vec![1.0/3.0; 3];
-        let nu = vec![1.0/3.0; 3];
+        let mu = vec![1.0 / 3.0; 3];
+        let nu = vec![1.0 / 3.0; 3];
 
         let sinkhorn = SinkhornSolver::new(0.1); // regularization ε
         let plan = sinkhorn.solve(&cost, &mu, &nu);
@@ -92,12 +88,8 @@ fn main() {
     println!("=== Lesson 5: Agent Matching via Optimal Assignment ===\n");
     {
         // Match agents in source distribution to target positions optimally
-        let agents = AgentDistribution::uniform(vec![
-            vec![0.0], vec![5.0], vec![10.0],
-        ]);
-        let targets = AgentDistribution::uniform(vec![
-            vec![1.0], vec![4.0], vec![11.0],
-        ]);
+        let agents = AgentDistribution::uniform(vec![vec![0.0], vec![5.0], vec![10.0]]);
+        let targets = AgentDistribution::uniform(vec![vec![1.0], vec![4.0], vec![11.0]]);
 
         let assignment = agents.optimal_assignment(&targets);
         println!("Agents: {:?}", agents.positions);
@@ -129,7 +121,11 @@ fn main() {
         // JKO (Jordan-Kinderlehrer-Otto) scheme: gradient descent in
         // Wasserstein space. Moves distribution toward minimum energy.
         let initial = AgentDistribution::uniform(vec![
-            vec![-2.0], vec![-1.0], vec![0.0], vec![1.0], vec![2.0],
+            vec![-2.0],
+            vec![-1.0],
+            vec![0.0],
+            vec![1.0],
+            vec![2.0],
         ]);
 
         let jko = JKOScheme::new(0.1, 10); // dt=0.1, 10 steps
