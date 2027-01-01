@@ -28,10 +28,10 @@ fn main() {
         // between two distributions. Here we use cross_cost_matrix.
         let source = AgentDistribution::uniform(vec![vec![0.0], vec![1.0]]);
         let target = AgentDistribution::uniform(vec![vec![0.5], vec![1.5]]);
-        let cost = source.cross_cost_matrix(&target);
+        let cost = source.cross_cost_matrix(&target).unwrap();
         println!("Source positions: {:?}", source.positions);
         println!("Target positions: {:?}", target.positions);
-        println!("Cost matrix (|x_i - y_j|):");
+        println!("Cost matrix (|x_i - y_j|^2):");
         for (i, row) in cost.iter().enumerate() {
             println!("  from {}: {:?}", i, row);
         }
@@ -49,15 +49,15 @@ fn main() {
         let mu = vec![0.5, 0.3, 0.2];
         let nu = vec![0.2, 0.3, 0.5];
 
-        let w1 = OptimalTransport::wasserstein_1(&cost, &mu, &nu);
-        let w2sq = OptimalTransport::wasserstein_2_squared(&cost, &mu, &nu);
-        let w2 = OptimalTransport::wasserstein_2(&cost, &mu, &nu);
+        let w1 = OptimalTransport::wasserstein_1(&cost, &mu, &nu).unwrap();
+        let w2sq = OptimalTransport::wasserstein_2_squared(&cost, &mu, &nu).unwrap();
+        let w2 = OptimalTransport::wasserstein_2(&cost, &mu, &nu).unwrap();
 
         println!("Distributions: mu={:?}, nu={:?}", mu, nu);
         println!("W1 distance: {:.4} (earth mover's)", w1);
         println!("W2² distance: {:.4}", w2sq);
         println!("W2 distance: {:.4}", w2);
-        println!("W1 ≤ W2 always holds (W1 = {:.4} ≤ {:.4})", w1, w2);
+        println!("(W2 expects squared distances in the cost matrix.)");
         println!();
     }
 
@@ -73,7 +73,7 @@ fn main() {
         let nu = vec![1.0 / 3.0; 3];
 
         let sinkhorn = SinkhornSolver::new(0.1); // regularization ε
-        let plan = sinkhorn.solve(&cost, &mu, &nu);
+        let plan = sinkhorn.solve(&cost, &mu, &nu).unwrap();
         let total_cost = SinkhornSolver::transport_cost(&plan, &cost);
 
         println!("Regularized transport plan (ε=0.1):");
@@ -91,7 +91,7 @@ fn main() {
         let agents = AgentDistribution::uniform(vec![vec![0.0], vec![5.0], vec![10.0]]);
         let targets = AgentDistribution::uniform(vec![vec![1.0], vec![4.0], vec![11.0]]);
 
-        let assignment = agents.optimal_assignment(&targets);
+        let assignment = agents.optimal_assignment(&targets).unwrap();
         println!("Agents: {:?}", agents.positions);
         println!("Targets: {:?}", targets.positions);
         println!("Optimal transport assignment:");
@@ -99,7 +99,7 @@ fn main() {
             println!("  agent {} → {:?}", i, row);
         }
 
-        let dist = agents.wasserstein_distance(&targets);
+        let dist = agents.wasserstein_distance(&targets).unwrap();
         println!("Wasserstein distance: {:.4}", dist);
         println!();
     }
@@ -108,7 +108,7 @@ fn main() {
     {
         // Spread: increase uncertainty around each agent position
         let tight = AgentDistribution::uniform(vec![vec![0.0], vec![1.0]]);
-        let spread = tight.spread(2.0);
+        let spread = tight.spread(2.0).unwrap();
 
         println!("Original positions: {:?}", tight.positions);
         println!("Spread positions (factor=2.0): {:?}", spread.positions);
@@ -129,7 +129,7 @@ fn main() {
         ]);
 
         let jko = JKOScheme::new(0.1, 10); // dt=0.1, 10 steps
-        let trajectory = jko.flow_to_origin(&initial);
+        let trajectory = jko.flow_to_origin(&initial).unwrap();
 
         println!("JKO gradient flow toward origin:");
         println!("  Step 0: {} agents", trajectory[0].len());
@@ -157,8 +157,10 @@ fn main() {
         let bary = OptimalTransport::barycenter(
             &[(mu1.as_slice(), &cost_refs), (mu2.as_slice(), &cost_refs)],
             &[0.5, 0.5],
-            10,
-        );
+            1000,
+            1.0,
+        )
+        .unwrap();
         println!("Distribution 1 (left):  {:?}", mu1);
         println!("Distribution 2 (right): {:?}", mu2);
         println!("Barycenter (50/50 blend): {:?}", bary);
